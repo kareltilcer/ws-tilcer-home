@@ -7,6 +7,7 @@ import { Button, Spinner } from '@/components/ui/ui'
 import { fmtDateISO } from '@/i18n/format'
 import { MarkdownView } from './MarkdownView'
 import { LinksEditor } from './LinksEditor'
+import { EMPTY_LINK_DRAFT } from './linkDraft'
 import { leadDetail } from './reminderLead'
 
 function recurrenceLabel(rrule: string | null): string {
@@ -84,7 +85,14 @@ export function EventDetail({
 
           <section>
             <h3 className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-subtle">Odkazy</h3>
-            <LinksEditor links={e.links} readOnly onAdd={() => {}} onRemove={() => {}} />
+            <LinksEditor
+              links={e.links}
+              readOnly
+              draft={EMPTY_LINK_DRAFT}
+              onDraftChange={() => {}}
+              onAdd={() => {}}
+              onRemove={() => {}}
+            />
           </section>
         </div>
       )}

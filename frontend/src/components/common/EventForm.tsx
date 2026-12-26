@@ -8,6 +8,7 @@ import { ResponsiveModal } from '@/components/ui/modal'
 import { Button, Input, Textarea } from '@/components/ui/ui'
 import { cn } from '@/lib/utils'
 import { LinksEditor, type EditableLink } from './LinksEditor'
+import { EMPTY_LINK_DRAFT, settleLinkDraft } from './linkDraft'
 import { asLead, DEFAULT_LEAD, LEAD_OPTIONS } from './reminderLead'
 
 type Recurrence = 'none' | 'weekly' | 'monthly' | 'yearly'
@@ -43,6 +44,10 @@ function buildRRule(rec: Recurrence, until: string): string {
   return s
 }
 
+function newLink(url: string, title: string): EditableLink {
+  return { id: `new-${crypto.randomUUID()}`, url, title: title || null }
+}
+
 // EventForm creates or edits an event (whole series). All-day date (no time
 // field), recurrence with an optional end date, and a reminder lead. Both of the
 // conditional blocks go through `Reserved` below: ALWAYS LAID OUT and merely
@@ -70,6 +75,7 @@ export function EventForm({
   const [reminderEnabled, setReminderEnabled] = useState(false)
   const [reminderLead, setReminderLead] = useState<ReminderLead>(DEFAULT_LEAD)
   const [links, setLinks] = useState<EditableLink[]>([])
+  const [linkDraft, setLinkDraft] = useState(EMPTY_LINK_DRAFT)
   const [error, setError] = useState('')
   const [confirming, setConfirming] = useState(false)
 
@@ -85,6 +91,7 @@ export function EventForm({
     setReminderEnabled(e?.reminder_enabled ?? false)
     setReminderLead(asLead(e?.reminder_lead))
     setLinks(e?.links.map((l) => ({ id: l.id, url: l.url, title: l.title })) ?? [])
+    setLinkDraft(EMPTY_LINK_DRAFT)
     setError('')
     setConfirming(false)
   }, [open, editing, existing.data])
@@ -92,17 +99,23 @@ export function EventForm({
   const wasRecurring = useMemo(() => !!existing.data?.rrule, [existing.data])
 
   const save = useMutation({
-    mutationFn: async () => {
+    // The links are an argument rather than read from state: attemptSave may have
+    // just moved the typed one into the list, and this closure would not have it yet.
+    mutationFn: async (toSave: EditableLink[]) => {
       const body: EventInput = {
         title: title.trim(),
-        description: description.trim() || undefined,
+        // ⚠ AN EMPTY STRING, NEVER undefined. JSON drops an undefined key and the
+        // PATCH reads a missing one as "unchanged", so an emptied description or a
+        // recurrence set to „nikdy“ survived a save that looked like it worked. ''
+        // is the clear the server understands; null it reads as "unchanged" too.
+        description: description.trim(),
         starts_on: startsOn,
-        rrule: buildRRule(recurrence, until) || undefined,
+        rrule: buildRRule(recurrence, until),
         reminder_enabled: reminderEnabled,
         reminder_lead: reminderEnabled ? reminderLead : undefined,
       }
       const saved = editing ? await api.updateEvent(eventId!, body) : await api.createEvent(body)
-      await reconcileLinks(saved.id, existing.data?.links ?? [], links)
+      await reconcileLinks(saved.id, existing.data?.links ?? [], toSave)
       return saved
     },
     onSuccess: () => {
@@ -123,12 +136,19 @@ export function EventForm({
     // value there is — null for an event with no reminder, and any code this build
     // does not know. The check that used to stand here could not fire, and its
     // message could not be read.
+    // A link still sitting in the inputs is part of what is being saved: it joins the
+    // list, or — if it is not an address — holds the save and says so.
+    const settled = settleLinkDraft(linkDraft)
+    if (!settled.ok) return setLinkDraft(settled.draft)
+    const toSave = settled.link ? [...links, newLink(settled.link.url, settled.link.title)] : links
+    setLinks(toSave)
+    setLinkDraft(EMPTY_LINK_DRAFT)
     // Editing a recurring event affects the whole series — confirm first.
     if (editing && wasRecurring && !confirming) {
       setConfirming(true)
       return
     }
-    save.mutate()
+    save.mutate(toSave)
   }
 
   return (
@@ -196,7 +216,9 @@ export function EventForm({
         <Field label="Odkazy">
           <LinksEditor
             links={links}
-            onAdd={(url, t) => setLinks((ls) => [...ls, { id: `new-${crypto.randomUUID()}`, url, title: t || null }])}
+            draft={linkDraft}
+            onDraftChange={setLinkDraft}
+            onAdd={(url, t) => setLinks((ls) => [...ls, newLink(url, t)])}
             onRemove={(id) => setLinks((ls) => ls.filter((l) => l.id !== id))}
           />
         </Field>
@@ -212,7 +234,7 @@ export function EventForm({
         footer={
           <>
             <Button variant="ghost" onClick={() => setConfirming(false)}>Zpět</Button>
-            <Button variant="primary" onClick={() => { setConfirming(false); save.mutate() }}>Uložit sérii</Button>
+            <Button variant="primary" onClick={() => { setConfirming(false); save.mutate(links) }}>Uložit sérii</Button>
           </>
         }
       >

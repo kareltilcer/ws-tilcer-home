@@ -94,6 +94,35 @@ func TestSameDayLeadAcceptedButNotAnyZero(t *testing.T) {
 	}
 }
 
+// '' is how the event form clears a field. A nil pointer is "unchanged" — which is
+// what a missing key AND an explicit null both decode to — so the empty string is the
+// only clear there is, and the form depends on it.
+func TestUpdate_EmptyStringClears(t *testing.T) {
+	f := newFixture(t)
+	ev, err := f.svc.CreateEvent(f.ctx, events.EventCreate{
+		Title: "Servis kotle", StartsOn: "2026-07-10",
+		Description: "Zavolat předem", RRule: "FREQ=WEEKLY;INTERVAL=1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	title, empty := "Kotel", ""
+	got, err := f.svc.UpdateEvent(f.ctx, ev.ID, events.EventUpdate{Title: &title})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Description == nil || got.RRule == nil {
+		t.Fatalf("absent fields changed: description=%v rrule=%v", got.Description, got.RRule)
+	}
+	got, err = f.svc.UpdateEvent(f.ctx, ev.ID, events.EventUpdate{Description: &empty, RRule: &empty})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Description != nil || got.RRule != nil {
+		t.Errorf("after clearing: description=%v rrule=%v, want nil/nil", got.Description, got.RRule)
+	}
+}
+
 func TestOccurrences_GroupedByMonth(t *testing.T) {
 	f := newFixture(t)
 	if _, err := f.svc.CreateEvent(f.ctx, events.EventCreate{

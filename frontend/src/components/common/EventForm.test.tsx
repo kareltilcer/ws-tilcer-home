@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -18,19 +18,29 @@ import { LEAD_LABELS } from './reminderLead'
 // class, not on visibility: in a browser both apply, in jsdom only one of them
 // exists, and that is why the component carries both.
 
-// Only the create call is stubbed: the form is rendered in create mode, so the
-// getEvent query never enables and reconcileLinks walks two empty lists.
-const createEvent = vi.hoisted(() => vi.fn())
+// getEvent only runs in edit mode, and the two link calls only when a test leaves
+// reconcileLinks something to do.
+const { createEvent, updateEvent, getEvent, addEventLink } = vi.hoisted(() => ({
+  createEvent: vi.fn(),
+  updateEvent: vi.fn(),
+  getEvent: vi.fn(),
+  addEventLink: vi.fn(),
+}))
 vi.mock('@/modules/events/api/endpoints', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
   createEvent,
+  updateEvent,
+  getEvent,
+  addEventLink,
 }))
 
-function renderForm() {
+beforeEach(() => vi.clearAllMocks())
+
+function renderForm(eventId?: string, onOpenChange: (open: boolean) => void = () => {}) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   return render(
     <QueryClientProvider client={qc}>
-      <EventForm open onOpenChange={() => {}} />
+      <EventForm eventId={eventId} open onOpenChange={onOpenChange} />
     </QueryClientProvider>,
   )
 }
@@ -106,5 +116,93 @@ describe('EventForm reminder lead', () => {
     await user.click(screen.getByRole('button', { name: LEAD_LABELS['2w'].chip }))
     expect(screen.getByRole('button', { name: LEAD_LABELS['2w'].chip })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('button', { name: LEAD_LABELS['0d'].chip })).toHaveAttribute('aria-pressed', 'false')
+  })
+})
+
+// ⚠ A SAVE THAT CLOSES THE FORM HAS CLAIMED TO SAVE WHAT THE FORM SHOWED. Each of
+// these was on screen when „Uložit“ was pressed, was dropped without a word, and came
+// to light only in the event's detail on Nástěnka.
+describe('EventForm saves everything on screen', () => {
+  const recurring = {
+    id: 'e1',
+    title: 'Servis kotle',
+    description: 'Zavolat předem',
+    starts_on: '2026-07-15',
+    rrule: 'FREQ=WEEKLY;INTERVAL=1',
+    timezone: 'Europe/Prague',
+    reminder_enabled: false,
+    reminder_lead: null,
+    archived: false,
+    created_by: null,
+    created_at: '',
+    updated_at: '',
+    links: [{ id: 'l1', event_id: 'e1', url: 'https://example.com/old', title: null, position: 'a' }],
+  }
+
+  async function fillNew(user: ReturnType<typeof userEvent.setup>) {
+    await user.type(screen.getByPlaceholderText('Např. Zaplatit plyn'), 'Zaplatit plyn')
+    const date = document.querySelectorAll('input[type="date"]')[0] as HTMLInputElement
+    fireEvent.change(date, { target: { value: '2026-07-15' } })
+  }
+
+  it('saves a link that was typed and never added with „Přidat“', async () => {
+    const user = userEvent.setup()
+    const onOpenChange = vi.fn()
+    createEvent.mockResolvedValue({ id: 'e1' })
+    renderForm(undefined, onOpenChange)
+    await fillNew(user)
+    await user.type(screen.getByLabelText('Adresa odkazu'), ' https://example.com/plyn ')
+    await user.type(screen.getByLabelText('Popisek odkazu'), 'Portál')
+    await user.click(screen.getByRole('button', { name: 'Vytvořit' }))
+
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
+    expect(addEventLink.mock.calls).toEqual([['e1', { url: 'https://example.com/plyn', title: 'Portál' }]])
+  })
+
+  it('holds the save, and says why, when what was typed is not an address', async () => {
+    const user = userEvent.setup()
+    renderForm()
+    await fillNew(user)
+    await user.type(screen.getByLabelText('Adresa odkazu'), 'example.com')
+    await user.click(screen.getByRole('button', { name: 'Vytvořit' }))
+
+    expect(screen.getByText('Zadejte platnou http(s) adresu.')).toBeInTheDocument()
+    expect(createEvent).not.toHaveBeenCalled()
+    expect(screen.getByLabelText('Adresa odkazu')).toHaveValue('example.com')
+  })
+
+  // The series confirmation sits between „Uložit“ and the save, so the typed link has
+  // to survive a second dialog — and must not be added once by each of them.
+  it('carries a typed link through the series confirmation, once', async () => {
+    const user = userEvent.setup()
+    getEvent.mockResolvedValue(recurring)
+    updateEvent.mockResolvedValue({ id: 'e1' })
+    const onOpenChange = vi.fn()
+    renderForm('e1', onOpenChange)
+    await screen.findByDisplayValue('Servis kotle')
+    await user.type(screen.getByLabelText('Adresa odkazu'), 'https://example.com/new')
+    await user.click(screen.getByRole('button', { name: 'Uložit' }))
+    await user.click(await screen.findByRole('button', { name: 'Uložit sérii' }))
+
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
+    expect(addEventLink.mock.calls).toEqual([['e1', { url: 'https://example.com/new', title: undefined }]])
+  })
+
+  // toEqual/toMatchObject treat a missing key and an undefined one alike, and the
+  // difference between those and '' is the whole bug — hence the values by name.
+  it('sends an emptied description and a removed recurrence as clears', async () => {
+    const user = userEvent.setup()
+    getEvent.mockResolvedValue(recurring)
+    updateEvent.mockResolvedValue({ id: 'e1' })
+    renderForm('e1')
+    await user.clear(await screen.findByDisplayValue('Zavolat předem'))
+    await user.click(screen.getByRole('button', { name: 'nikdy' }))
+    await user.click(screen.getByRole('button', { name: 'Uložit' }))
+    await user.click(await screen.findByRole('button', { name: 'Uložit sérii' }))
+
+    await waitFor(() => expect(updateEvent).toHaveBeenCalled())
+    const body = updateEvent.mock.calls[0][1]
+    expect(body.description).toBe('')
+    expect(body.rrule).toBe('')
   })
 })
