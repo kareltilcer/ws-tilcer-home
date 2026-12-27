@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { toast } from 'sonner'
 import { Check, Plus, Trash2, X } from 'lucide-react'
 import { qk } from '@/api/keys'
 import * as api from '@/modules/todo/api/endpoints'
@@ -10,6 +11,7 @@ import { cn } from '@/lib/utils'
 import { count, PLURAL } from '@/i18n/plural'
 import { MarkdownView } from './MarkdownView'
 import { LinksEditor } from './LinksEditor'
+import { EMPTY_LINK_DRAFT, settleLinkDraft } from './linkDraft'
 
 export function CardDetail({
   cardId,
@@ -39,11 +41,16 @@ export function CardDetail({
   // reported the useMutation inside as a rules-of-hooks violation and, worse,
   // could not check the CALL SITES at all — a later `cond ? mutate(…) : null`
   // would have desynced every mutation after it with nothing going red.
-  const useInvalidatingMutation = <A, R>(fn: (a: A) => Promise<R>) =>
-    useMutation({ mutationFn: fn, onSuccess: invalidate })
+  const useInvalidatingMutation = <A, R>(fn: (a: A) => Promise<R>, onError?: () => void) =>
+    useMutation({ mutationFn: fn, onSuccess: invalidate, onError })
 
   const mUpdate = useInvalidatingMutation((body: Parameters<typeof api.updateCard>[1]) => api.updateCard(cardId, body))
-  const mAddLink = useInvalidatingMutation((b: { url: string; title?: string }) => api.addCardLink(cardId, b))
+  // It says when it fails because it can run as the dialog closes (see close), when
+  // there is no list left on screen for a missing link to be missing from.
+  const mAddLink = useInvalidatingMutation(
+    (b: { url: string; title?: string }) => api.addCardLink(cardId, b),
+    () => toast.error('Odkaz se nepodařilo uložit'),
+  )
   const mDelLink = useInvalidatingMutation((id: string) => api.deleteCardLink(id))
   const mAddChk = useInvalidatingMutation((text: string) => api.addChecklistItem(cardId, { text }))
   const mSetChk = useInvalidatingMutation((v: { id: string; done: boolean }) => api.updateChecklistItem(v.id, { done: v.done }))
@@ -51,11 +58,27 @@ export function CardDetail({
   const mAttach = useInvalidatingMutation((labelId: string) => api.attachLabel(cardId, labelId))
   const mDetach = useInvalidatingMutation((labelId: string) => api.detachLabel(cardId, labelId))
 
+  const [linkDraft, setLinkDraft] = useState(EMPTY_LINK_DRAFT)
+  const addLink = (url: string, t: string) => mAddLink.mutate({ url, title: t || undefined })
+
+  // Everything in this dialog saves itself and there is no „Uložit“ to forget, so
+  // closing it is the last chance a typed link gets. An address that cannot be saved
+  // does not hold the dialog open — it is only said out loud instead of vanishing.
+  const close = (next: boolean) => {
+    if (!next) {
+      const settled = settleLinkDraft(linkDraft)
+      if (!settled.ok) toast.error('Odkaz se neuložil', { description: settled.draft.error })
+      else if (settled.link) addLink(settled.link.url, settled.link.title)
+      setLinkDraft(EMPTY_LINK_DRAFT)
+    }
+    onOpenChange(next)
+  }
+
   const c = card.data
   const title = c?.title ?? '…'
 
   return (
-    <ResponsiveModal open={open} onOpenChange={onOpenChange} title={title}>
+    <ResponsiveModal open={open} onOpenChange={close} title={title}>
       {card.isLoading || !c ? (
         <div className="grid place-items-center py-10">
           <Spinner />
@@ -92,7 +115,9 @@ export function CardDetail({
             <LinksEditor
               links={c.links}
               readOnly={readOnly}
-              onAdd={(url, t) => mAddLink.mutate({ url, title: t || undefined })}
+              draft={linkDraft}
+              onDraftChange={setLinkDraft}
+              onAdd={addLink}
               onRemove={(id) => mDelLink.mutate(id)}
             />
           </Section>

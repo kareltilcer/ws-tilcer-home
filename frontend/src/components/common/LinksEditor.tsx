@@ -1,6 +1,6 @@
-import { useState } from 'react'
 import { ExternalLink, Plus, Trash2 } from 'lucide-react'
 import { Button, Input } from '@/components/ui/ui'
+import { EMPTY_LINK_DRAFT, LINK_URL_ERROR, settleLinkDraft, type LinkDraft } from './linkDraft'
 
 export interface EditableLink {
   id: string
@@ -11,31 +11,32 @@ export interface EditableLink {
 // LinksEditor is the shared link list+editor for cards AND events (identical
 // {url, title?} shape). Enforces the http/https scheme allowlist client-side,
 // mirroring the API's 422.
+//
+// ⚠ `draft` IS THE CALLER'S AND IT IS REQUIRED. What is typed here and not yet added
+// has to be visible to whatever saves or closes around this editor — see linkDraft.ts
+// for what was lost while it was private.
 export function LinksEditor({
   links,
+  draft,
+  onDraftChange,
   onAdd,
   onRemove,
   readOnly,
 }: {
   links: EditableLink[]
+  draft: LinkDraft
+  onDraftChange: (draft: LinkDraft) => void
   onAdd: (url: string, title: string) => void
   onRemove: (id: string) => void
   readOnly?: boolean
 }) {
-  const [url, setUrl] = useState('')
-  const [title, setTitle] = useState('')
-  const [error, setError] = useState('')
-
   const submit = () => {
-    const trimmed = url.trim()
-    if (!/^https?:\/\/.+/i.test(trimmed)) {
-      setError('Zadejte platnou http(s) adresu.')
-      return
-    }
-    onAdd(trimmed, title.trim())
-    setUrl('')
-    setTitle('')
-    setError('')
+    const settled = settleLinkDraft(draft)
+    if (!settled.ok) return onDraftChange(settled.draft)
+    // Nothing typed is fine for a save and not for „Přidat“, which was asked for a link.
+    if (!settled.link) return onDraftChange({ ...draft, error: LINK_URL_ERROR })
+    onAdd(settled.link.url, settled.link.title)
+    onDraftChange(EMPTY_LINK_DRAFT)
   }
 
   return (
@@ -70,14 +71,14 @@ export function LinksEditor({
         <div className="space-y-1.5 pt-1">
           <div className="flex flex-col gap-1.5 sm:flex-row">
             <Input
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
+              value={draft.url}
+              onChange={(e) => onDraftChange({ ...draft, url: e.target.value, error: '' })}
               placeholder="https://…"
               aria-label="Adresa odkazu"
             />
             <Input
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
+              value={draft.title}
+              onChange={(e) => onDraftChange({ ...draft, title: e.target.value, error: '' })}
               placeholder="Popisek (nepovinné)"
               aria-label="Popisek odkazu"
               className="sm:max-w-[40%]"
@@ -86,7 +87,7 @@ export function LinksEditor({
               <Plus size={14} aria-hidden /> Přidat
             </Button>
           </div>
-          {error && <p className="text-[13px] text-danger">{error}</p>}
+          {draft.error && <p className="text-[13px] text-danger">{draft.error}</p>}
         </div>
       )}
     </div>

@@ -1,13 +1,15 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { ApiError } from '@/api/client'
 import { qk } from '@/api/keys'
 import * as api from '@/modules/events/api/endpoints'
 import type { EventInput } from '@/modules/events/api/endpoints'
 import type { ReminderLead } from '@/api/types'
 import { ResponsiveModal } from '@/components/ui/modal'
-import { Button, Input, Textarea } from '@/components/ui/ui'
+import { Button, Input, Spinner, Textarea } from '@/components/ui/ui'
 import { cn } from '@/lib/utils'
 import { LinksEditor, type EditableLink } from './LinksEditor'
+import { EMPTY_LINK_DRAFT, settleLinkDraft } from './linkDraft'
 import { asLead, DEFAULT_LEAD, LEAD_OPTIONS } from './reminderLead'
 
 type Recurrence = 'none' | 'weekly' | 'monthly' | 'yearly'
@@ -43,6 +45,10 @@ function buildRRule(rec: Recurrence, until: string): string {
   return s
 }
 
+function newLink(url: string, title: string): EditableLink {
+  return { id: `new-${crypto.randomUUID()}`, url, title: title || null }
+}
+
 // EventForm creates or edits an event (whole series). All-day date (no time
 // field), recurrence with an optional end date, and a reminder lead. Both of the
 // conditional blocks go through `Reserved` below: ALWAYS LAID OUT and merely
@@ -70,8 +76,25 @@ export function EventForm({
   const [reminderEnabled, setReminderEnabled] = useState(false)
   const [reminderLead, setReminderLead] = useState<ReminderLead>(DEFAULT_LEAD)
   const [links, setLinks] = useState<EditableLink[]>([])
+  const [linkDraft, setLinkDraft] = useState(EMPTY_LINK_DRAFT)
   const [error, setError] = useState('')
   const [confirming, setConfirming] = useState(false)
+  // The event a „Vytvořit“ has already made, when one of its links then failed: the
+  // form stays open, and pressing it again must finish that event, not make another.
+  const [createdId, setCreatedId] = useState<string | null>(null)
+  // What the last try sent, while the form is still open over it (see save).
+  const lastSent = useRef<EventInput | null>(null)
+
+  // ⚠ NOT IN THE PREFILL BELOW, which runs again on every refetch — and saving causes
+  // one: the PATCH is echoed over the websocket while the links are still being sent.
+  // Cleared there, a link that then failed was gone from the form, message and all.
+  useEffect(() => {
+    if (!open) return
+    setLinkDraft(EMPTY_LINK_DRAFT)
+    setError('')
+    setCreatedId(null)
+    lastSent.current = null
+  }, [open, eventId])
 
   // Prefill from the existing event (or reset for create) when opened.
   useEffect(() => {
@@ -85,24 +108,53 @@ export function EventForm({
     setReminderEnabled(e?.reminder_enabled ?? false)
     setReminderLead(asLead(e?.reminder_lead))
     setLinks(e?.links.map((l) => ({ id: l.id, url: l.url, title: l.title })) ?? [])
-    setError('')
     setConfirming(false)
   }, [open, editing, existing.data])
 
   const wasRecurring = useMemo(() => !!existing.data?.rrule, [existing.data])
 
+  // ⚠ NO FIELDS AND NO „Uložit“ UNTIL THE EVENT IS HERE. Empty fields would be shown
+  // for an event that has values, and an unticked reminder is sent as "off".
+  const missing = editing && !existing.data
+
   const save = useMutation({
     mutationFn: async () => {
+      // The typed link is sent from the inputs and stays in them: moved into the list
+      // first, it would be lost to a refetch before it is saved. attemptSave has
+      // already refused one that is not an address.
+      const typed = settleLinkDraft(linkDraft)
+      const toSave = typed.ok && typed.link ? [...links, newLink(typed.link.url, typed.link.title)] : links
+      const rrule = buildRRule(recurrence, until)
+      const loaded = existing.data
       const body: EventInput = {
         title: title.trim(),
-        description: description.trim() || undefined,
+        // ⚠ undefined MEANS "UNCHANGED" AND '' MEANS "CLEAR IT", and both are needed.
+        // JSON drops an undefined key, so an emptied description or a recurrence set to
+        // „nikdy“ has to go as '' (null the PATCH reads as "unchanged" too). One nobody
+        // touched has to be left out: this form can be filled from a cached event, and
+        // its blank would clear what somebody else has written since. With no event
+        // loaded there is nothing to compare with, and what is on screen is sent.
+        // A field an earlier try sent is sent again: that try may have stored it, and
+        // with no refetch since, `loaded` is older than that — put back to what it was,
+        // the field would look untouched and the event would keep the other value.
+        description:
+          loaded && lastSent.current?.description === undefined && description === (loaded.description ?? '')
+            ? undefined
+            : description.trim(),
         starts_on: startsOn,
-        rrule: buildRRule(recurrence, until) || undefined,
+        rrule: loaded && lastSent.current?.rrule === undefined && rrule === (loaded.rrule ?? '') ? undefined : rrule,
         reminder_enabled: reminderEnabled,
         reminder_lead: reminderEnabled ? reminderLead : undefined,
       }
-      const saved = editing ? await api.updateEvent(eventId!, body) : await api.createEvent(body)
-      await reconcileLinks(saved.id, existing.data?.links ?? [], links)
+      lastSent.current = body
+      const id = eventId ?? createdId
+      const saved = id ? await api.updateEvent(id, body) : await api.createEvent(body)
+      if (!id) setCreatedId(saved.id)
+      await reconcileLinks(saved.id, loaded?.links ?? [], toSave, (added, stored) => {
+        // A link that is stored stops being a new one, or a save that fails further on
+        // would add it again on the next try.
+        setLinks((ls) => ls.map((l) => (l.id === added.id ? { ...l, id: stored.id } : l)))
+      })
       return saved
     },
     onSuccess: () => {
@@ -123,6 +175,10 @@ export function EventForm({
     // value there is — null for an event with no reminder, and any code this build
     // does not know. The check that used to stand here could not fire, and its
     // message could not be read.
+    // A link still sitting in the inputs is part of what is being saved, so one that
+    // is not an address holds the save and says so.
+    const typed = settleLinkDraft(linkDraft)
+    if (!typed.ok) return setLinkDraft(typed.draft)
     // Editing a recurring event affects the whole series — confirm first.
     if (editing && wasRecurring && !confirming) {
       setConfirming(true)
@@ -141,71 +197,88 @@ export function EventForm({
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
             Zrušit
           </Button>
-          <Button variant="primary" loading={save.isPending} onClick={attemptSave}>
+          <Button variant="primary" loading={save.isPending} disabled={missing} onClick={attemptSave}>
             {editing ? 'Uložit' : 'Vytvořit'}
           </Button>
         </>
       }
     >
-      <div className="space-y-5">
-        <Field label="Název">
-          <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Např. Zaplatit plyn" autoFocus />
-        </Field>
-
-        <Field label="Popis">
-          <Textarea value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Markdown…" className="min-h-[90px]" />
-        </Field>
-
-        <Field label="Datum (celodenní)">
-          <Input type="date" value={startsOn} onChange={(e) => setStartsOn(e.target.value)} className="max-w-[220px]" />
-        </Field>
-
-        <Field label="Opakování">
-          <div className="flex flex-wrap gap-1.5">
-            {RECURRENCE_OPTIONS.map((o) => (
-              <Chip key={o.value} active={recurrence === o.value} onClick={() => setRecurrence(o.value)}>
-                {o.label}
-              </Chip>
-            ))}
+      {missing ? (
+        existing.isError ? (
+          <div className="py-10 text-center">
+            <p className="mb-3 text-sm text-danger">Událost se nepodařilo načíst.</p>
+            <Button variant="secondary" size="sm" onClick={() => void existing.refetch()}>
+              Zkusit znovu
+            </Button>
           </div>
-          {/* An end date only means anything for a repeating event; its space is
-              held either way, so choosing a recurrence reveals it in place. */}
-          <Reserved shown={recurrence !== 'none'} className="mt-2">
-            <Field label="Konec opakování (nepovinné)">
-              <Input type="date" value={until} onChange={(e) => setUntil(e.target.value)} className="max-w-[220px]" />
-            </Field>
-          </Reserved>
-        </Field>
+        ) : (
+          <div className="grid place-items-center py-10">
+            <Spinner />
+          </div>
+        )
+      ) : (
+        <div className="space-y-5">
+          <Field label="Název">
+            <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Např. Zaplatit plyn" autoFocus />
+          </Field>
 
-        <Field label="Připomínka">
-          <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" checked={reminderEnabled} onChange={(e) => setReminderEnabled(e.target.checked)} className="h-4 w-4" />
-            Připomenout
-          </label>
-          {/* A lead only means anything once the box is ticked; its space is held
-              either way, so ticking it reveals the chips in place. */}
-          <Reserved shown={reminderEnabled} className="mt-2 flex flex-wrap gap-1.5">
-            {LEAD_OPTIONS.map((o) => (
-              <Chip key={o.value} active={reminderLead === o.value} onClick={() => setReminderLead(o.value)}>
-                {o.label}
-              </Chip>
-            ))}
-          </Reserved>
-        </Field>
+          <Field label="Popis">
+            <Textarea value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Markdown…" className="min-h-[90px]" />
+          </Field>
 
-        <Field label="Odkazy">
-          <LinksEditor
-            links={links}
-            onAdd={(url, t) => setLinks((ls) => [...ls, { id: `new-${crypto.randomUUID()}`, url, title: t || null }])}
-            onRemove={(id) => setLinks((ls) => ls.filter((l) => l.id !== id))}
-          />
-        </Field>
+          <Field label="Datum (celodenní)">
+            <Input type="date" value={startsOn} onChange={(e) => setStartsOn(e.target.value)} className="max-w-[220px]" />
+          </Field>
 
-        {editing && wasRecurring && (
-          <p className="rounded-md border border-warn/40 bg-warn/10 px-3 py-2 text-[13px] text-fg">{SERIES_WARNING}</p>
-        )}
-        {error && <p className="text-[13px] text-danger">{error}</p>}
-      </div>
+          <Field label="Opakování">
+            <div className="flex flex-wrap gap-1.5">
+              {RECURRENCE_OPTIONS.map((o) => (
+                <Chip key={o.value} active={recurrence === o.value} onClick={() => setRecurrence(o.value)}>
+                  {o.label}
+                </Chip>
+              ))}
+            </div>
+            {/* An end date only means anything for a repeating event; its space is
+                held either way, so choosing a recurrence reveals it in place. */}
+            <Reserved shown={recurrence !== 'none'} className="mt-2">
+              <Field label="Konec opakování (nepovinné)">
+                <Input type="date" value={until} onChange={(e) => setUntil(e.target.value)} className="max-w-[220px]" />
+              </Field>
+            </Reserved>
+          </Field>
+
+          <Field label="Připomínka">
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={reminderEnabled} onChange={(e) => setReminderEnabled(e.target.checked)} className="h-4 w-4" />
+              Připomenout
+            </label>
+            {/* A lead only means anything once the box is ticked; its space is held
+                either way, so ticking it reveals the chips in place. */}
+            <Reserved shown={reminderEnabled} className="mt-2 flex flex-wrap gap-1.5">
+              {LEAD_OPTIONS.map((o) => (
+                <Chip key={o.value} active={reminderLead === o.value} onClick={() => setReminderLead(o.value)}>
+                  {o.label}
+                </Chip>
+              ))}
+            </Reserved>
+          </Field>
+
+          <Field label="Odkazy">
+            <LinksEditor
+              links={links}
+              draft={linkDraft}
+              onDraftChange={setLinkDraft}
+              onAdd={(url, t) => setLinks((ls) => [...ls, newLink(url, t)])}
+              onRemove={(id) => setLinks((ls) => ls.filter((l) => l.id !== id))}
+            />
+          </Field>
+
+          {editing && wasRecurring && (
+            <p className="rounded-md border border-warn/40 bg-warn/10 px-3 py-2 text-[13px] text-fg">{SERIES_WARNING}</p>
+          )}
+          {error && <p className="text-[13px] text-danger">{error}</p>}
+        </div>
+      )}
 
       {/* Pre-save confirmation for a recurring series edit. */}
       <ResponsiveModal open={confirming} onOpenChange={setConfirming} title="Upravit celou sérii?"
@@ -277,17 +350,26 @@ function Chip({ active, onClick, children }: { active: boolean; onClick: () => v
   )
 }
 
-// reconcileLinks adds newly-added links and deletes removed ones.
+// reconcileLinks adds newly-added links and deletes removed ones. It stops at the first
+// request that fails, so onStored reports each added link as soon as it is saved.
 async function reconcileLinks(
   eventId: string,
   before: { id: string; url: string; title: string | null }[],
   after: EditableLink[],
+  onStored: (added: EditableLink, stored: { id: string }) => void,
 ) {
   const afterIds = new Set(after.filter((l) => !l.id.startsWith('new-')).map((l) => l.id))
   for (const b of before) {
-    if (!afterIds.has(b.id)) await api.deleteEventLink(b.id)
+    if (afterIds.has(b.id)) continue
+    try {
+      await api.deleteEventLink(b.id)
+    } catch (e) {
+      // Already gone is what was asked for. A save that failed further on starts over
+      // from here, and would otherwise stop at this link every time.
+      if (!(e instanceof ApiError && e.status === 404)) throw e
+    }
   }
   for (const a of after) {
-    if (a.id.startsWith('new-')) await api.addEventLink(eventId, { url: a.url, title: a.title ?? undefined })
+    if (a.id.startsWith('new-')) onStored(a, await api.addEventLink(eventId, { url: a.url, title: a.title ?? undefined }))
   }
 }
