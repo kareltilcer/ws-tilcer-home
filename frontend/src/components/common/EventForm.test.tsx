@@ -300,6 +300,38 @@ describe('EventForm saves everything on screen', () => {
     expect(deleteEventLink).not.toHaveBeenCalled()
   })
 
+  // The event is created before its links are, so the form can be left open over an event
+  // that already exists.
+  it('finishes the event it created when a link failed, instead of creating another', async () => {
+    const user = userEvent.setup()
+    const onOpenChange = vi.fn()
+    createEvent.mockResolvedValue({ id: 'e9' })
+    updateEvent.mockResolvedValue({ id: 'e9' })
+    addEventLink.mockResolvedValueOnce({ id: 'l1' }).mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ id: 'l2' })
+    renderForm(undefined, onOpenChange)
+    await fillNew(user)
+    await enter(user, screen.getByPlaceholderText('Markdown…'), 'Zavolat předem')
+    await enter(user, screen.getByLabelText('Adresa odkazu'), 'https://example.com/a')
+    await user.click(screen.getByRole('button', { name: 'Přidat' }))
+    await enter(user, screen.getByLabelText('Adresa odkazu'), 'https://example.com/b')
+    await user.click(screen.getByRole('button', { name: 'Vytvořit' }))
+    await screen.findByText('offline')
+
+    // Emptied between the two tries: the event already has it, so it must go as a clear.
+    await user.clear(screen.getByPlaceholderText('Markdown…'))
+    await user.click(screen.getByRole('button', { name: 'Vytvořit' }))
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
+    expect(createEvent).toHaveBeenCalledTimes(1)
+    expect(updateEvent).toHaveBeenCalledTimes(1)
+    expect(updateEvent.mock.calls[0][0]).toBe('e9')
+    expect(updateEvent.mock.calls[0][1].description).toBe('')
+    expect(addEventLink.mock.calls.map((c) => [c[0], c[1].url])).toEqual([
+      ['e9', 'https://example.com/a'],
+      ['e9', 'https://example.com/b'],
+      ['e9', 'https://example.com/b'],
+    ])
+  })
+
   it('gets past a removed link that is already gone, to the ones it still has to add', async () => {
     const user = userEvent.setup()
     const onOpenChange = vi.fn()

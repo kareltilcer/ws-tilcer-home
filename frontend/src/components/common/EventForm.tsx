@@ -79,6 +79,9 @@ export function EventForm({
   const [linkDraft, setLinkDraft] = useState(EMPTY_LINK_DRAFT)
   const [error, setError] = useState('')
   const [confirming, setConfirming] = useState(false)
+  // The event a „Vytvořit“ has already made, when one of its links then failed: the
+  // form stays open, and pressing it again must finish that event, not make another.
+  const [createdId, setCreatedId] = useState<string | null>(null)
 
   // ⚠ NOT IN THE PREFILL BELOW, which runs again on every refetch — and saving causes
   // one: the PATCH is echoed over the websocket while the links are still being sent.
@@ -87,6 +90,7 @@ export function EventForm({
     if (!open) return
     setLinkDraft(EMPTY_LINK_DRAFT)
     setError('')
+    setCreatedId(null)
   }, [open, eventId])
 
   // Prefill from the existing event (or reset for create) when opened.
@@ -118,25 +122,28 @@ export function EventForm({
       const typed = settleLinkDraft(linkDraft)
       const toSave = typed.ok && typed.link ? [...links, newLink(typed.link.url, typed.link.title)] : links
       const rrule = buildRRule(recurrence, until)
+      const loaded = existing.data
       const body: EventInput = {
         title: title.trim(),
         // ⚠ undefined MEANS "UNCHANGED" AND '' MEANS "CLEAR IT", and both are needed.
         // JSON drops an undefined key, so an emptied description or a recurrence set to
         // „nikdy“ has to go as '' (null the PATCH reads as "unchanged" too). One nobody
         // touched has to be left out: this form can be filled from a cached event, and
-        // its blank would clear what somebody else has written since.
-        description: description === (existing.data?.description ?? '') ? undefined : description.trim(),
+        // its blank would clear what somebody else has written since. With no event
+        // loaded there is nothing to compare with, and what is on screen is sent.
+        description: loaded && description === (loaded.description ?? '') ? undefined : description.trim(),
         starts_on: startsOn,
-        rrule: rrule === (existing.data?.rrule ?? '') ? undefined : rrule,
+        rrule: loaded && rrule === (loaded.rrule ?? '') ? undefined : rrule,
         reminder_enabled: reminderEnabled,
         reminder_lead: reminderEnabled ? reminderLead : undefined,
       }
-      const saved = editing ? await api.updateEvent(eventId!, body) : await api.createEvent(body)
-      await reconcileLinks(saved.id, existing.data?.links ?? [], toSave, (added, stored) => {
+      const id = eventId ?? createdId
+      const saved = id ? await api.updateEvent(id, body) : await api.createEvent(body)
+      if (!id) setCreatedId(saved.id)
+      await reconcileLinks(saved.id, loaded?.links ?? [], toSave, (added, stored) => {
         // A link that is stored stops being a new one, or a save that fails further on
-        // would add it again on the next try. Only when editing: „Vytvořit“ pressed
-        // again makes another event, which needs every link.
-        if (editing) setLinks((ls) => ls.map((l) => (l.id === added.id ? { ...l, id: stored.id } : l)))
+        // would add it again on the next try.
+        setLinks((ls) => ls.map((l) => (l.id === added.id ? { ...l, id: stored.id } : l)))
       })
       return saved
     },
