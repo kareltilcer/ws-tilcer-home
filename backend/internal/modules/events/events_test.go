@@ -94,8 +94,8 @@ func TestSameDayLeadAcceptedButNotAnyZero(t *testing.T) {
 	}
 }
 
-// '' is how the event form clears a field. A nil pointer is "unchanged" — which is
-// what a missing key AND an explicit null both decode to — so the empty string is the
+// An empty string is how the event form clears a field. A nil pointer is "unchanged"
+// — which is what a missing key AND an explicit null both decode to — so it is the
 // only clear there is, and the form depends on it.
 func TestUpdate_EmptyStringClears(t *testing.T) {
 	f := newFixture(t)

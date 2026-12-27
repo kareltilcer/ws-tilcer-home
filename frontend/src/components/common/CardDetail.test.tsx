@@ -43,7 +43,10 @@ async function openWith(url: string) {
     </QueryClientProvider>,
   )
   const input = await screen.findByLabelText('Adresa odkazu')
-  if (url) await user.type(input, url)
+  if (url) {
+    await user.click(input)
+    await user.paste(url)
+  }
   await user.click(screen.getByRole('button', { name: 'Zavřít' }))
   expect(screen.getByText('zavřeno')).toBeInTheDocument()
   return { invalidated }

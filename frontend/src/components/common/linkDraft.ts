@@ -15,11 +15,15 @@ export const EMPTY_LINK_DRAFT: LinkDraft = { url: '', title: '', error: '' }
 
 export const LINK_URL_ERROR = 'Zadejte platnou http(s) adresu.'
 
-// isLinkUrl mirrors the API's 422 (events/todo validateURL): an http(s) scheme AND a
-// host. The host is spelled out because `new URL` is more forgiving than the server —
-// it reads "https:///x" as the host "x".
+// isLinkUrl refuses what the API would answer with a 422 (events/todo validateURL): an
+// http(s) scheme AND a host, in an address Go's url.Parse can read. `new URL` is more
+// forgiving than that, so what it lets through is spelled out: "https:///x" (it reads
+// the host "x"), a backslash ending the host, a control character, and a "%" that
+// escapes nothing — which Go refuses everywhere but in the query.
 function isLinkUrl(url: string): boolean {
-  if (!/^https?:\/\/[^\s/?#]/i.test(url)) return false
+  if (!/^https?:\/\/[^\s/?#\\]+([/?#]|$)/i.test(url) || /\p{Cc}/u.test(url)) return false
+  const [address, ...fragment] = url.split('#')
+  if (/%(?![0-9a-f]{2})/i.test([address.split('?')[0], ...fragment].join('#'))) return false
   try {
     return new URL(url).hostname !== ''
   } catch {
