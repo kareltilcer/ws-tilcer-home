@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ApiError } from '@/api/client'
 import { qk } from '@/api/keys'
@@ -82,6 +82,8 @@ export function EventForm({
   // The event a „Vytvořit“ has already made, when one of its links then failed: the
   // form stays open, and pressing it again must finish that event, not make another.
   const [createdId, setCreatedId] = useState<string | null>(null)
+  // What the last try sent, while the form is still open over it (see save).
+  const lastSent = useRef<EventInput | null>(null)
 
   // ⚠ NOT IN THE PREFILL BELOW, which runs again on every refetch — and saving causes
   // one: the PATCH is echoed over the websocket while the links are still being sent.
@@ -91,6 +93,7 @@ export function EventForm({
     setLinkDraft(EMPTY_LINK_DRAFT)
     setError('')
     setCreatedId(null)
+    lastSent.current = null
   }, [open, eventId])
 
   // Prefill from the existing event (or reset for create) when opened.
@@ -131,12 +134,19 @@ export function EventForm({
         // touched has to be left out: this form can be filled from a cached event, and
         // its blank would clear what somebody else has written since. With no event
         // loaded there is nothing to compare with, and what is on screen is sent.
-        description: loaded && description === (loaded.description ?? '') ? undefined : description.trim(),
+        // A field an earlier try sent is sent again: that try may have stored it, and
+        // with no refetch since, `loaded` is older than that — put back to what it was,
+        // the field would look untouched and the event would keep the other value.
+        description:
+          loaded && lastSent.current?.description === undefined && description === (loaded.description ?? '')
+            ? undefined
+            : description.trim(),
         starts_on: startsOn,
-        rrule: loaded && rrule === (loaded.rrule ?? '') ? undefined : rrule,
+        rrule: loaded && lastSent.current?.rrule === undefined && rrule === (loaded.rrule ?? '') ? undefined : rrule,
         reminder_enabled: reminderEnabled,
         reminder_lead: reminderEnabled ? reminderLead : undefined,
       }
+      lastSent.current = body
       const id = eventId ?? createdId
       const saved = id ? await api.updateEvent(id, body) : await api.createEvent(body)
       if (!id) setCreatedId(saved.id)

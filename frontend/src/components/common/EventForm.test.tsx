@@ -300,6 +300,35 @@ describe('EventForm saves everything on screen', () => {
     expect(deleteEventLink).not.toHaveBeenCalled()
   })
 
+  // „loaded“ is still the event from before the first try when no refetch came, and the
+  // first try has already stored the other value: put back, it has to be sent again.
+  it('sends a description and a recurrence put back to what they were after a link failed', async () => {
+    const user = userEvent.setup()
+    const onOpenChange = vi.fn()
+    getEvent.mockResolvedValue(recurring)
+    updateEvent.mockResolvedValue({ id: 'e1' })
+    addEventLink.mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ id: 'l2' })
+    renderForm('e1', onOpenChange)
+    const save = async () => {
+      await user.click(screen.getByRole('button', { name: 'Uložit' }))
+      await user.click(await screen.findByRole('button', { name: 'Uložit sérii' }))
+    }
+    await user.clear(await screen.findByDisplayValue('Zavolat předem'))
+    await user.click(screen.getByRole('button', { name: 'nikdy' }))
+    await enter(user, screen.getByLabelText('Adresa odkazu'), 'https://example.com/new')
+    await save()
+    await screen.findByText('offline')
+
+    await enter(user, screen.getByPlaceholderText('Markdown…'), 'Zavolat předem')
+    await user.click(screen.getByRole('button', { name: 'týdně' }))
+    await save()
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
+    expect(updateEvent.mock.calls.map((c) => [c[1].description, c[1].rrule])).toEqual([
+      ['', ''],
+      ['Zavolat předem', 'FREQ=WEEKLY;INTERVAL=1'],
+    ])
+  })
+
   // The event is created before its links are, so the form can be left open over an event
   // that already exists.
   it('finishes the event it created when a link failed, instead of creating another', async () => {
