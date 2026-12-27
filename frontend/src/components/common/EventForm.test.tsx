@@ -219,6 +219,23 @@ describe('EventForm saves everything on screen', () => {
     expect(body.rrule).toBe('')
   })
 
+  // The other half of the clear above. The form can be filled from a cached event, so a
+  // blank nobody touched is not known to be blank on the server.
+  it('does not send a blank description or recurrence nobody touched', async () => {
+    const user = userEvent.setup()
+    getEvent.mockResolvedValue({ ...recurring, description: null, rrule: null })
+    updateEvent.mockResolvedValue({ id: 'e1' })
+    renderForm('e1')
+    await enter(user, await screen.findByDisplayValue('Servis kotle'), ' a komína')
+    await user.click(screen.getByRole('button', { name: 'Uložit' }))
+
+    await waitFor(() => expect(updateEvent).toHaveBeenCalled())
+    const body = updateEvent.mock.calls[0][1]
+    expect(body.title).toBe('Servis kotle a komína')
+    expect(body.description).toBeUndefined()
+    expect(body.rrule).toBeUndefined()
+  })
+
   // Every change to an event reaches this form as a refetch, the echo of its own PATCH
   // included, and a refetch fills the form again.
   it('keeps a typed link when the event is refetched under the form', async () => {
@@ -257,6 +274,32 @@ describe('EventForm saves everything on screen', () => {
     expect(addEventLink.mock.calls[1]).toEqual(['e1', { url: 'https://example.com/new', title: undefined }])
   })
 
+  // With no refetch in between — the connection that failed the request carries the echo
+  // too — nothing but the form itself knows that the first link is already stored.
+  it('does not add a link again when a later one failed', async () => {
+    const user = userEvent.setup()
+    const onOpenChange = vi.fn()
+    getEvent.mockResolvedValue({ ...recurring, rrule: null })
+    updateEvent.mockResolvedValue({ id: 'e1' })
+    addEventLink.mockResolvedValueOnce({ id: 'l2' }).mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ id: 'l3' })
+    renderForm('e1', onOpenChange)
+    await screen.findByDisplayValue('Servis kotle')
+    await enter(user, screen.getByLabelText('Adresa odkazu'), 'https://example.com/a')
+    await user.click(screen.getByRole('button', { name: 'Přidat' }))
+    await enter(user, screen.getByLabelText('Adresa odkazu'), 'https://example.com/b')
+    await user.click(screen.getByRole('button', { name: 'Uložit' }))
+    await screen.findByText('offline')
+
+    await user.click(screen.getByRole('button', { name: 'Uložit' }))
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
+    expect(addEventLink.mock.calls.map((c) => c[1].url)).toEqual([
+      'https://example.com/a',
+      'https://example.com/b',
+      'https://example.com/b',
+    ])
+    expect(deleteEventLink).not.toHaveBeenCalled()
+  })
+
   it('gets past a removed link that is already gone, to the ones it still has to add', async () => {
     const user = userEvent.setup()
     const onOpenChange = vi.fn()
@@ -274,9 +317,8 @@ describe('EventForm saves everything on screen', () => {
   })
 })
 
-// ⚠ AN EDIT FORM WITH NO EVENT IN IT IS NOT AN EMPTY EVENT. Everything on screen is
-// saved, blanks included, so saving one that never loaded would clear the description
-// and the recurrence of the event it failed to show.
+// ⚠ AN EDIT FORM WITH NO EVENT IN IT IS NOT AN EMPTY EVENT. Saving one that never
+// loaded would switch off the reminder of the event it failed to show.
 describe('EventForm before the event is there', () => {
   it('has nothing to fill in or save while the event loads', () => {
     getEvent.mockReturnValue(new Promise(() => {}))

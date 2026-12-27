@@ -106,9 +106,8 @@ export function EventForm({
 
   const wasRecurring = useMemo(() => !!existing.data?.rrule, [existing.data])
 
-  // ⚠ NO FIELDS AND NO „Uložit“ UNTIL THE EVENT IS HERE. The save sends every field,
-  // blanks as clears, so saving over an event that did not load would wipe its
-  // description and its recurrence.
+  // ⚠ NO FIELDS AND NO „Uložit“ UNTIL THE EVENT IS HERE. Empty fields would be shown
+  // for an event that has values, and an unticked reminder is sent as "off".
   const missing = editing && !existing.data
 
   const save = useMutation({
@@ -118,20 +117,27 @@ export function EventForm({
       // already refused one that is not an address.
       const typed = settleLinkDraft(linkDraft)
       const toSave = typed.ok && typed.link ? [...links, newLink(typed.link.url, typed.link.title)] : links
+      const rrule = buildRRule(recurrence, until)
       const body: EventInput = {
         title: title.trim(),
-        // ⚠ AN EMPTY STRING, NEVER undefined. JSON drops an undefined key and the
-        // PATCH reads a missing one as "unchanged", so an emptied description or a
-        // recurrence set to „nikdy“ survived a save that looked like it worked. ''
-        // is the clear the server understands; null it reads as "unchanged" too.
-        description: description.trim(),
+        // ⚠ undefined MEANS "UNCHANGED" AND '' MEANS "CLEAR IT", and both are needed.
+        // JSON drops an undefined key, so an emptied description or a recurrence set to
+        // „nikdy“ has to go as '' (null the PATCH reads as "unchanged" too). One nobody
+        // touched has to be left out: this form can be filled from a cached event, and
+        // its blank would clear what somebody else has written since.
+        description: description === (existing.data?.description ?? '') ? undefined : description.trim(),
         starts_on: startsOn,
-        rrule: buildRRule(recurrence, until),
+        rrule: rrule === (existing.data?.rrule ?? '') ? undefined : rrule,
         reminder_enabled: reminderEnabled,
         reminder_lead: reminderEnabled ? reminderLead : undefined,
       }
       const saved = editing ? await api.updateEvent(eventId!, body) : await api.createEvent(body)
-      await reconcileLinks(saved.id, existing.data?.links ?? [], toSave)
+      await reconcileLinks(saved.id, existing.data?.links ?? [], toSave, (added, stored) => {
+        // A link that is stored stops being a new one, or a save that fails further on
+        // would add it again on the next try. Only when editing: „Vytvořit“ pressed
+        // again makes another event, which needs every link.
+        if (editing) setLinks((ls) => ls.map((l) => (l.id === added.id ? { ...l, id: stored.id } : l)))
+      })
       return saved
     },
     onSuccess: () => {
@@ -327,11 +333,13 @@ function Chip({ active, onClick, children }: { active: boolean; onClick: () => v
   )
 }
 
-// reconcileLinks adds newly-added links and deletes removed ones.
+// reconcileLinks adds newly-added links and deletes removed ones. It stops at the first
+// request that fails, so onStored reports each added link as soon as it is saved.
 async function reconcileLinks(
   eventId: string,
   before: { id: string; url: string; title: string | null }[],
   after: EditableLink[],
+  onStored: (added: EditableLink, stored: { id: string }) => void,
 ) {
   const afterIds = new Set(after.filter((l) => !l.id.startsWith('new-')).map((l) => l.id))
   for (const b of before) {
@@ -345,6 +353,6 @@ async function reconcileLinks(
     }
   }
   for (const a of after) {
-    if (a.id.startsWith('new-')) await api.addEventLink(eventId, { url: a.url, title: a.title ?? undefined })
+    if (a.id.startsWith('new-')) onStored(a, await api.addEventLink(eventId, { url: a.url, title: a.title ?? undefined }))
   }
 }
